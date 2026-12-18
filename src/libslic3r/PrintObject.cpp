@@ -2055,6 +2055,29 @@ void PrintObject::detect_surfaces_type()
     bool interface_shells = ! spiral_mode && m_config.interface_shells.value;
     size_t num_layers     = spiral_mode ? std::min(size_t(this->printing_region(0).config().bottom_shell_layers), m_layers.size()) : m_layers.size();
 
+    // Narrow-feature filtering belongs to the physical top, before modifier
+    // ownership splits it. Opening each region separately also rounds its
+    // artificial borders, leaving cracks when the regions are joined again.
+    // Cache by the actual filtering radius, rather than by print settings.
+    std::vector<std::map<float, ExPolygons>> physical_top;
+    if (!interface_shells && !any_spiral_mode && PrintObject::clip_multipart_objects &&
+        this->num_printing_regions() > 1 && m_layers.size() > 1) {
+        physical_top.resize(m_layers.size());
+        tbb::parallel_for(size_t(0), m_layers.size() - 1, [&](size_t layer_id) {
+            m_print->throw_if_canceled();
+            const Layer &layer = *m_layers[layer_id];
+            const ExPolygons exposed = diff_ex_by_piece(layer.lslices, to_polygons(m_layers[layer_id + 1]->lslices), ApplySafetyOffset::Yes);
+            for (const LayerRegion *region : layer.regions()) {
+                if (region->slices.empty() || region->region().config().counterbore_hole_bridging.value == chbFilled)
+                    continue;
+                const float radius = region->flow(frExternalPerimeter).scaled_width() / 10.f;
+                auto [entry, inserted] = physical_top[layer_id].try_emplace(radius);
+                if (inserted)
+                    entry->second = opening_ex(exposed, radius);
+            }
+        });
+    }
+
     // The regions of a layer do not see each other here, and a layer cut through a fine relief takes far longer than the
     // others, so the regions run next to each other instead of one after another, each still over all layers.
     tbb::parallel_for(size_t(0), this->num_printing_regions(), [&](size_t region_id) {
@@ -2077,7 +2100,7 @@ void PrintObject::detect_surfaces_type()
             		((num_layers > 1) ? num_layers - 1 : num_layers) :
             		// In non-spiral vase mode, go over all layers.
             		m_layers.size()),
-            [this, region_id, interface_shells, &surfaces_new, spiral_mode, any_spiral_mode](const tbb::blocked_range<size_t>& range) {
+            [this, region_id, interface_shells, &surfaces_new, &physical_top, spiral_mode, any_spiral_mode](const tbb::blocked_range<size_t>& range) {
                 // If we have soluble support material, don't bridge. The overhang will be squished against a soluble layer separating
                 // the support from the print.
                 // BBS: the above logic only applys for normal(auto) support. Complete logic:
@@ -2136,10 +2159,20 @@ void PrintObject::detect_surfaces_type()
                     // of current layer and upper one)
                     Surfaces top;
                     if (upper_layer) {
-                        ExPolygons upper_slices = interface_shells ?
-                            diff_ex(layerm_slices_surfaces, upper_layer->m_regions[region_id]->slices.surfaces, ApplySafetyOffset::Yes) :
-                            diff_ex_by_piece(layerm_slices_surfaces, to_polygons(upper_layer->lslices), ApplySafetyOffset::Yes);
-                        surfaces_append(top, opening_ex(upper_slices, offset), stTop);
+                        const ExPolygons *physical = nullptr;
+                        if (!physical_top.empty() && layerm->region().config().counterbore_hole_bridging.value != chbFilled) {
+                            const auto it = physical_top[idx_layer].find(offset);
+                            if (it != physical_top[idx_layer].end())
+                                physical = &it->second;
+                        }
+                        if (physical != nullptr) {
+                            surfaces_append(top, intersection_ex(*physical, layerm_slices_surfaces, ApplySafetyOffset::Yes), stTop);
+                        } else {
+                            ExPolygons upper_slices = interface_shells ?
+                                diff_ex(layerm_slices_surfaces, upper_layer->m_regions[region_id]->slices.surfaces, ApplySafetyOffset::Yes) :
+                                diff_ex_by_piece(layerm_slices_surfaces, to_polygons(upper_layer->lslices), ApplySafetyOffset::Yes);
+                            surfaces_append(top, opening_ex(upper_slices, offset), stTop);
+                        }
                     } else {
                         // if no upper layer, all surfaces of this one are solid
                         // we clone surfaces because we're going to clear the slices collection
@@ -2620,7 +2653,7 @@ void PrintObject::process_external_surfaces()
                         // lower layer
                     	(layer_idx == 0) ? nullptr : m_layers[layer_idx - 1],
                         // lower layer polygons with density > 0%
-                    	(layer_idx == 0 || surfaces_covered.empty() || surfaces_covered[layer_idx - 1].empty()) ? nullptr : &surfaces_covered[layer_idx - 1]);
+                        (layer_idx == 0 || surfaces_covered.empty() || surfaces_covered[layer_idx - 1].empty()) ? nullptr : &surfaces_covered[layer_idx - 1]);
                 }
             }
         );

@@ -497,8 +497,11 @@ Surfaces expand_merge_surfaces(
     //NOTE: The current regularization of the shells can create small unasigned regions in the object (E.G. benchy)
     // without the following closing operation, those regions will stay unfilled and cause small holes in the expanded surface.
     // look for narrow_ensure_vertical_wall_thickness_region_radius filter.
-    // ORCA: the closing must not fuse the fills on both sides of a wall.
-    expanded = intersection_ex(closing_ex(expanded, closing_radius), fill_boundaries);
+    // Closing may add material only within this region's fill boundary. Keep
+    // the source and wave expansions intact: clipping those again can cut gaps
+    // between adjacent regions whose shared edges were rounded independently.
+    const ExPolygons closed = intersection_ex(closing_ex(expanded, closing_radius), fill_boundaries);
+    expanded = union_ex(expanded, closed);
     // Trim the zones by the expanded expolygons. ORCA: all of them, the closing reaches into zones not expanded into.
     for (ExpansionZone& expansion_zone : expansion_zones)
         expansion_zone.expolygons = diff_ex(expansion_zone.expolygons, expanded);
